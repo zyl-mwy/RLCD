@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributions import Categorical
 
 
 class CBAM(nn.Module):
@@ -77,99 +78,160 @@ class MultiScaleFusion(nn.Module):
         f_high = F.interpolate(f_high, size=self.out_size, mode="bilinear", align_corners=False)
 
         fused = torch.cat([f_low, f_mid, f_high], dim=1)
-        fused = self.fusion(fused)
+        fused = self.fusion(fused)  # (B,16,256,256)
         return fused
 
 
 class RLEncoder(nn.Module):
+    """Shared encoder for Actor-Critic."""
     def __init__(self, in_channels=19):
         super().__init__()
         self.conv_layers = nn.Sequential(
-            nn.Conv2d(in_channels, 64, 4, stride=2, padding=1),
+            nn.Conv2d(in_channels, 64, 4, stride=2, padding=1),   # -> (64,128,128)
             nn.ReLU(inplace=True),
-            nn.Conv2d(64, 128, 4, stride=2, padding=1),
+            nn.Conv2d(64, 128, 4, stride=2, padding=1),          # -> (128,64,64)
             nn.ReLU(inplace=True),
-            nn.Conv2d(128, 256, 4, stride=2, padding=1),
+            nn.Conv2d(128, 256, 4, stride=2, padding=1),         # -> (256,32,32)
             nn.ReLU(inplace=True)
         )
         self.attention = nn.Sequential(
-            nn.Conv2d(256, 1, 1),
+            nn.Conv2d(256, 1, 1),   # -> (1,32,32)
             nn.Sigmoid()
         )
 
     def forward(self, x):
-        x = self.conv_layers(x)
-        attn = self.attention(x)
-        return x * attn
+        feat = self.conv_layers(x)      # (B,256,32,32)
+        attn = self.attention(feat)     # (B,1,32,32)
+        return feat * attn              # broadcast -> (B,256,32,32)
 
 
-class ActorHead(nn.Module):
-    def __init__(self, max_delta=0.2):
+class DiscreteActorHead(nn.Module):
+    """
+    Actor head for discrete actions.
+    Outputs pixel-wise logits with K=6 actions:
+    [-0.5, -0.2, -0.1, +0.1, +0.2, +0.5]
+    """
+    def __init__(self, num_actions=6):
         super().__init__()
-        self.max_delta = float(max_delta)
+        self.num_actions = int(num_actions)
         self.decoder = nn.Sequential(
-            nn.ConvTranspose2d(256, 128, 4, stride=2, padding=1),
+            nn.ConvTranspose2d(256, 128, 4, stride=2, padding=1),  # -> (128,64,64)
             nn.ReLU(inplace=True),
-            nn.ConvTranspose2d(128, 64, 4, stride=2, padding=1),
+            nn.ConvTranspose2d(128, 64, 4, stride=2, padding=1),   # -> (64,128,128)
             nn.ReLU(inplace=True),
-            nn.ConvTranspose2d(64, 32, 4, stride=2, padding=1),
+            nn.ConvTranspose2d(64, 32, 4, stride=2, padding=1),    # -> (32,256,256)
             nn.ReLU(inplace=True),
-            nn.Conv2d(32, 1, 3, padding=1),
-            nn.Tanh()
+            nn.Conv2d(32, self.num_actions, 3, padding=1)          # -> (6,256,256) logits
         )
 
     def forward(self, x):
-        return self.decoder(x) * self.max_delta
+        return self.decoder(x)  # (B,6,256,256)
 
 
-class CriticHead(nn.Module):
+class CriticHeadGAP(nn.Module):
+    """Lightweight critic using global average pooling (recommended)."""
     def __init__(self):
         super().__init__()
         self.spatial_path = nn.Sequential(
-            nn.Conv2d(256, 512, 3, padding=1),
-            nn.MaxPool2d(2),
-            nn.ReLU(inplace=True)
+            nn.Conv2d(256, 512, 3, padding=1),   # -> (512,32,32)
+            nn.ReLU(inplace=True),
+            nn.AdaptiveAvgPool2d((1, 1))         # -> (512,1,1)
         )
         self.fc = nn.Sequential(
-            nn.Linear(512 * 16 * 16, 256),
+            nn.Linear(512, 256),
             nn.ReLU(inplace=True),
             nn.Linear(256, 1)
         )
 
     def forward(self, x):
-        x = self.spatial_path(x)
-        x = x.view(x.size(0), -1)
-        return self.fc(x)
+        x = self.spatial_path(x)        # (B,512,1,1)
+        x = x.view(x.size(0), -1)       # (B,512)
+        return self.fc(x)               # (B,1)
 
 
 class PPONetwork(nn.Module):
-    def __init__(self, max_delta=0.2, init_log_std=0.0):
+    """
+    Discrete-action PPO network (pixel-wise Categorical policy).
+    Action set A={±0.1, ±0.2, ±0.5} (no zero action).
+    """
+    def __init__(self):
         super().__init__()
         self.encoder = RLEncoder(in_channels=19)
-        self.actor = ActorHead(max_delta=max_delta)
-        self.critic = CriticHead()
-        self.log_std = nn.Parameter(torch.full((1, 1, 1, 1), float(init_log_std)))
+        self.actor = DiscreteActorHead(num_actions=6)
+        self.critic = CriticHeadGAP()
+
+        # Mapping indices -> action deltas (no zero)
+        self.register_buffer(
+            "action_values",
+            torch.tensor([-0.5, -0.2, -0.1, 0.1, 0.2, 0.5], dtype=torch.float32)
+        )
+
+    def _ids_to_delta(self, action_ids: torch.Tensor) -> torch.Tensor:
+        """
+        action_ids: (B,H,W) int64
+        returns: (B,1,H,W) float
+        """
+        delta = self.action_values[action_ids]   # (B,H,W)
+        return delta.unsqueeze(1)                # (B,1,H,W)
 
     def forward(self, fused_feat, pred_map, conf_map, sc_map):
-        state = torch.cat([fused_feat, pred_map, conf_map, sc_map], dim=1)
-        shared_feat = self.encoder(state)
-        values = self.critic(shared_feat)
-        mean = self.actor(shared_feat)
-        std = torch.exp(self.log_std)
-        dist = torch.distributions.Normal(mean, std)
-        actions = dist.rsample()
-        actions = torch.clamp(actions, -self.actor.max_delta, self.actor.max_delta)
-        log_probs = dist.log_prob(actions)
-        return actions, log_probs, values, dist
+        """
+        fused_feat: (B,16,256,256)
+        pred_map : (B,1,256,256)
+        conf_map : (B,1,256,256)
+        sc_map   : (B,1,256,256)
 
-    def evaluate_actions(self, state, actions):
-        fused_feat, pred_map, conf_map, sc_map = state
-        state_tensor = torch.cat([fused_feat, pred_map, conf_map, sc_map], dim=1)
-        shared_feat = self.encoder(state_tensor)
-        mean = self.actor(shared_feat)
-        std = torch.exp(self.log_std)
-        dist = torch.distributions.Normal(mean, std)
-        log_probs = dist.log_prob(actions)
-        entropy = dist.entropy()
-        values = self.critic(shared_feat)
-        return log_probs, entropy, values
+        returns:
+          action_ids: (B,H,W)  int64
+          delta_map : (B,1,H,W)
+          logp_map  : (B,H,W)
+          ent_map   : (B,H,W)
+          values    : (B,1)
+        """
+        state = torch.cat([fused_feat, pred_map, conf_map, sc_map], dim=1)  # (B,19,256,256)
+        shared_feat = self.encoder(state)                                   # (B,256,32,32)
+
+        values = self.critic(shared_feat)                                   # (B,1)
+        logits = self.actor(shared_feat)                                    # (B,6,256,256)
+
+        B, K, H, W = logits.shape
+        logits_flat = logits.permute(0, 2, 3, 1).reshape(-1, K)             # (B*H*W, K)
+        dist = Categorical(logits=logits_flat)
+
+        action_ids_flat = dist.sample()                                     # (B*H*W,)
+        logp_flat = dist.log_prob(action_ids_flat)                          # (B*H*W,)
+        ent_flat = dist.entropy()                                           # (B*H*W,)
+
+        action_ids = action_ids_flat.view(B, H, W)                          # (B,H,W)
+        logp_map = logp_flat.view(B, H, W)
+        ent_map = ent_flat.view(B, H, W)
+
+        delta_map = self._ids_to_delta(action_ids)                          # (B,1,H,W)
+        return action_ids, delta_map, logp_map, ent_map, values
+
+    def evaluate_actions(self, fused_feat, pred_map, conf_map, sc_map, action_ids):
+        """
+        PPO update: compute log_probs/entropy/value for given action_ids.
+        action_ids: (B,H,W) int64
+        returns:
+          logp_map: (B,H,W)
+          ent_map : (B,H,W)
+          values  : (B,1)
+        """
+        state = torch.cat([fused_feat, pred_map, conf_map, sc_map], dim=1)  # (B,19,256,256)
+        shared_feat = self.encoder(state)                                   # (B,256,32,32)
+
+        values = self.critic(shared_feat)                                   # (B,1)
+        logits = self.actor(shared_feat)                                    # (B,6,256,256)
+
+        B, K, H, W = logits.shape
+        logits_flat = logits.permute(0, 2, 3, 1).reshape(-1, K)             # (B*H*W, K)
+        dist = Categorical(logits=logits_flat)
+
+        action_flat = action_ids.reshape(-1)                                # (B*H*W,)
+        logp_flat = dist.log_prob(action_flat)
+        ent_flat = dist.entropy()
+
+        logp_map = logp_flat.view(B, H, W)
+        ent_map = ent_flat.view(B, H, W)
+        return logp_map, ent_map, values
